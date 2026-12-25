@@ -10,8 +10,15 @@ import {
 import { FastURL } from "srvx";
 import type { EventHandlerRequest, TypedServerRequest } from "./types/handler.ts";
 import type { H3Core } from "./h3.ts";
+import type { H3Config } from "./types/h3.ts";
 import type { DisposeState } from "./utils/internal/dispose.ts";
 import type { kNotFound } from "./response.ts";
+
+export interface OnResponseState {
+  hooks: ((response: Response, event: H3Event) => unknown)[];
+  handled?: boolean;
+  drain: (response: Response, event: H3Event, config: H3Config) => Promise<Response>;
+}
 
 const kEventNS = "h3.internal.event.";
 
@@ -25,6 +32,8 @@ export const kEventResErrHeaders: unique symbol = /* @__PURE__ */ Symbol.for(
 export const kMalformedURL: unique symbol = /* @__PURE__ */ Symbol.for(`${kEventNS}malformed`);
 
 export const kEventDispose: unique symbol = /* @__PURE__ */ Symbol.for(`${kEventNS}dispose`);
+
+export const kEventOnResponse: unique symbol = /* @__PURE__ */ Symbol.for(`${kEventNS}onResponse`);
 
 export interface HTTPEvent<TRequest extends EventHandlerRequest = EventHandlerRequest> {
   /**
@@ -46,10 +55,12 @@ export interface H3Event<TRequest extends EventHandlerRequest = EventHandlerRequ
   [kMalformedURL]?: boolean;
   /** @internal Dispose state, installed by the first `onDispose` registration. */
   [kEventDispose]?: DisposeState;
+  /** @internal Deferred `onResponse()` middleware hooks queued while unwinding errors/404s. */
+  [kEventOnResponse]?: OnResponseState;
   /**
-   * @internal Set when no route matched in the app that owns the event, so
-   * `onError()` renders the miss as a 404. Shares its key with the `kNotFound`
-   * handler return value.
+   * @internal Set when no route matched: `true` for the app that owns the event (or a
+   * standalone event), `false` for a nested app miss that should fall through to its parent.
+   * Shares its key with the `kNotFound` handler return value.
    */
   [kNotFound]?: boolean;
 }

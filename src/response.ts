@@ -7,6 +7,7 @@ import { sanitizeStatusCode, sanitizeStatusMessage } from "./utils/sanitize.ts";
 import type { H3Config } from "./types/h3.ts";
 import {
   kEventDispose,
+  kEventOnResponse,
   kEventRes,
   kEventResHeaders,
   kEventResErrHeaders,
@@ -36,6 +37,14 @@ export function toResponse(
   }
   if (typeof (response as PromiseLike<Response>)?.then === "function") {
     return toResponse(response, event, config);
+  }
+
+  if (event[kEventOnResponse]) {
+    return toResponse(
+      event[kEventOnResponse].drain(response as Response, event, config),
+      event,
+      config,
+    );
   }
 
   const { onResponse } = config;
@@ -137,7 +146,8 @@ export class HTTPResponse {
 // Assigned on the prototype (not as a class field) to keep it out of the public type surface.
 (HTTPResponse.prototype as HTTPResponseBrand)[kHTTPResponse] = true;
 
-function prepareResponse(
+/** @internal */
+export function prepareResponse(
   val: unknown,
   event: H3Event,
   config: H3Config,
@@ -176,6 +186,9 @@ function prepareResponse(
     const { onError } = config;
     const errHeaders = event[kEventRes]?.[kEventResErrHeaders];
     if (onError && !nested) {
+      if (event[kEventOnResponse]) {
+        event[kEventOnResponse].handled = true;
+      }
       return Promise.resolve()
         .then(() => onError(error, event))
         .catch(toError)

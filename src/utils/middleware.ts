@@ -1,8 +1,9 @@
 import { HTTPError } from "../error.ts";
-import { kHandled, kNotFound, toResponse } from "../response.ts";
+import { kHandled, kNotFound, prepareResponse, toError } from "../response.ts";
 import type { MaybePromise } from "../types/_utils.ts";
+import type { H3Config } from "../types/h3.ts";
 
-import type { H3Event } from "../event.ts";
+import { kEventOnResponse, type H3Event } from "../event.ts";
 import type { Middleware } from "../types/handler.ts";
 import { assertBodySize } from "./body.ts";
 
@@ -22,11 +23,109 @@ export function onRequest(hook: (event: H3Event) => MaybePromise<void>): Middlew
  */
 export function onResponse(hook: (response: Response, event: H3Event) => unknown): Middleware {
   return async function _onResponseMiddleware(event, next) {
-    const rawBody = await next();
-    const response = await toResponse(rawBody, event);
+    let rawBody: unknown;
+    try {
+      rawBody = await next();
+    } catch (rawError) {
+      // The response is already handled (e.g. a failed Node.js stream, reported to the
+      // app error hook): it is not an error to render
+      if (rawError === kHandled) {
+        throw rawError;
+      }
+      // Defer the hook so outer onError() middleware, toMiddleware() error propagation,
+      // and mount() pathname restoration run before the error is rendered into a Response.
+      queueOnResponseHook(event, hook);
+      throw rawError;
+    }
+    if (rawBody === kNotFound) {
+      if (event[kNotFound] === false) {
+        // Nested app miss: let the parent app fall through without running this hook
+        return rawBody;
+      }
+      if (event[kNotFound]) {
+        // Top-level unmatched route: defer hook so outer onError() middleware still sees kNotFound
+        queueOnResponseHook(event, hook);
+        return rawBody;
+      }
+    }
+    const response = await renderForOnResponse(rawBody, event, event.app?.config || {});
     const hookResponse = await hook(response, event);
     return hookResponse || response;
   };
+}
+
+function queueOnResponseHook(
+  event: H3Event,
+  hook: (response: Response, event: H3Event) => unknown,
+): void {
+  let state = event[kEventOnResponse];
+  if (!state) {
+    state = event[kEventOnResponse] = {
+      hooks: [],
+      drain: drainOnResponseHooks,
+    };
+  }
+  state.hooks.push(hook);
+}
+
+async function renderForOnResponse(
+  val: unknown,
+  event: H3Event,
+  config: H3Config,
+): Promise<Response> {
+  let response: Response;
+  try {
+    response = await prepareResponse(val, event, config);
+  } catch (error) {
+    response = await prepareResponse(toError(error), event, config);
+  }
+  if (event[kEventOnResponse]) {
+    response = await drainOnResponseHooks(response, event, config);
+  }
+  return response;
+}
+
+async function drainOnResponseHooks(
+  response: Response,
+  event: H3Event,
+  config: H3Config,
+): Promise<Response> {
+  let current = response;
+  let handled = false;
+  while (event[kEventOnResponse]) {
+    const state = event[kEventOnResponse];
+    event[kEventOnResponse] = undefined;
+    handled ||= !!state.handled;
+    for (const hook of state.hooks) {
+      let nextVal: unknown;
+      let isError = false;
+      try {
+        const hookRes = await hook(current, event);
+        if (!hookRes) {
+          continue;
+        }
+        nextVal = hookRes;
+      } catch (hookError) {
+        if (hookError === kHandled) {
+          throw hookError;
+        }
+        nextVal = toError(hookError);
+        isError = true;
+      }
+      const nextIsError = isError || nextVal instanceof Error;
+      try {
+        current = await prepareResponse(nextVal, event, config, nextIsError && handled);
+      } catch (prepError) {
+        current = await prepareResponse(toError(prepError), event, config, handled);
+        handled = true;
+        continue;
+      }
+      if (nextIsError) {
+        handled = true;
+      }
+    }
+  }
+  return current;
 }
 
 /**

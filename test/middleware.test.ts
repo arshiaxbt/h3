@@ -1,10 +1,11 @@
-import { beforeEach } from "vitest";
+import { beforeEach, vi } from "vitest";
 import { describeMatrix } from "./_setup.ts";
 import { H3 } from "../src/h3.ts";
 import { defineHandler } from "../src/handler.ts";
 import { Hono } from "hono";
 import { toMiddleware } from "../src/middleware.ts";
-import { onError, onResponse } from "../src/index.ts";
+import { HTTPError, onDispose, onError, onResponse } from "../src/index.ts";
+import { kHandled, kNotFound } from "../src/response.ts";
 
 describeMatrix("middleware", (t, { it, expect }) => {
   beforeEach(() => {
@@ -418,5 +419,415 @@ describeMatrix("onError middleware", (t, { it, expect }) => {
     expect(await (await t.fetch("/inner")).text()).toBe("inner");
     expect(await (await t.fetch("/outer")).text()).toBe("outer");
     expect(await (await t.fetch("/missing")).text()).toBe("outer caught");
+  });
+});
+
+describeMatrix("onResponse middleware", (t, { it, expect }) => {
+  it("runs when a handler throws an HTTPError or Error (#1762)", async () => {
+    const seen: string[] = [];
+    const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
+    t.app.use(
+      onResponse((response, event) => {
+        seen.push(`${event.url.pathname} ${response.status}`);
+      }),
+    );
+    t.app.get("/ok", () => "ok");
+    t.app.get("/denied", () => {
+      throw new HTTPError({ status: 401 });
+    });
+    t.app.get("/boom", () => {
+      throw new Error("boom");
+    });
+
+    expect((await t.fetch("/ok")).status).toBe(200);
+    expect((await t.fetch("/denied")).status).toBe(401);
+    expect((await t.fetch("/boom")).status).toBe(500);
+    expect((await t.fetch("/missing")).status).toBe(404);
+
+    expect(seen).toEqual(["/ok 200", "/denied 401", "/boom 500", "/missing 404"]);
+    expect(t.hooks.onResponse).toHaveBeenCalledTimes(4);
+    expect(t.hooks.onError).toHaveBeenCalledTimes(3);
+    t.errors = [];
+    consoleError.mockRestore();
+  });
+
+  it("normalizes non-Error throws without leaking them as 200 responses", async () => {
+    const seen: number[] = [];
+    const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
+    t.app.use(
+      onResponse((response) => {
+        seen.push(response.status);
+      }),
+    );
+    t.app.get("/num", () => {
+      throw 418;
+    });
+    t.app.get("/obj", () => {
+      throw { secret: "db-password", status: 403 };
+    });
+    t.app.get("/str", () => {
+      throw "internal-secret";
+    });
+
+    const numRes = await t.fetch("/num");
+    expect(numRes.status).toBe(418);
+
+    const objRes = await t.fetch("/obj");
+    expect(objRes.status).toBe(500);
+    expect(await objRes.text()).not.toContain("db-password");
+
+    const strRes = await t.fetch("/str");
+    expect(strRes.status).toBe(500);
+    expect(await strRes.text()).not.toContain("internal-secret");
+
+    expect(seen).toEqual([418, 500, 500]);
+    t.errors = [];
+    consoleError.mockRestore();
+  });
+
+  it("respects app silent, onError replacement, and errHeaders on thrown errors", async () => {
+    const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
+    const seen: number[] = [];
+    const appOnResponse = vi.fn();
+    const appOnError = vi.fn((error: HTTPError) => {
+      if (error.status === 401) {
+        return new Response("custom-denied", { status: 418 });
+      }
+    });
+    const app = new H3({
+      silent: true,
+      onError: appOnError,
+      onResponse: appOnResponse,
+    });
+    app.use(
+      onResponse((response) => {
+        seen.push(response.status);
+      }),
+    );
+    app.get("/denied", () => {
+      throw new HTTPError({ status: 401 });
+    });
+    app.get("/boom", (event) => {
+      event.res.headers.set("x-success", "1");
+      event.res.errHeaders.set("x-error", "1");
+      throw new Error("boom");
+    });
+
+    const denied = await app.request("/denied");
+    expect(denied.status).toBe(418);
+    expect(await denied.text()).toBe("custom-denied");
+
+    const boom = await app.request("/boom");
+    expect(boom.status).toBe(500);
+    expect(boom.headers.get("x-error")).toBe("1");
+    expect(boom.headers.get("x-success")).toBeNull();
+
+    expect(seen).toEqual([418, 500]);
+    expect(appOnError).toHaveBeenCalledTimes(2);
+    expect(appOnResponse).toHaveBeenCalledTimes(2);
+    expect(consoleError).not.toHaveBeenCalled();
+    consoleError.mockRestore();
+  });
+
+  it("can replace an error response returned from the hook", async () => {
+    t.app.use(
+      onResponse((response) => {
+        if (response.status === 401) {
+          return new Response("replaced", { status: 403 });
+        }
+      }),
+    );
+    t.app.get("/denied", () => {
+      throw new HTTPError({ status: 401 });
+    });
+
+    const res = await t.fetch("/denied");
+    expect(res.status).toBe(403);
+    expect(await res.text()).toBe("replaced");
+    expect(t.hooks.onResponse).toHaveBeenCalledTimes(1);
+    expect(t.hooks.onError).toHaveBeenCalledTimes(1);
+  });
+
+  it("rethrows kHandled without calling the hook", async () => {
+    const hook = vi.fn();
+    t.app.use(onResponse(hook));
+    t.app.get("/handled", () => {
+      throw kHandled;
+    });
+
+    const res = await t.fetch("/handled");
+    expect(res.status).toBe(200);
+    expect(hook).not.toHaveBeenCalled();
+  });
+
+  it("nested app with onResponse falls through to the parent app on 404", async () => {
+    const innerSeen: string[] = [];
+    const outerSeen: string[] = [];
+    const inner = new H3()
+      .use(
+        onResponse(
+          (res, event) => void innerSeen.push(`outer:${event.url.pathname} ${res.status}`),
+        ),
+      )
+      .use(
+        onResponse(
+          (res, event) => void innerSeen.push(`inner:${event.url.pathname} ${res.status}`),
+        ),
+      )
+      .get("/inner", () => "inner");
+    t.app.use(
+      onResponse((res, event) => void outerSeen.push(`${event.url.pathname} ${res.status}`)),
+    );
+    t.app.use(toMiddleware(inner));
+    t.app.get("/outer", () => "outer");
+    t.app.get("/ret-404", () => kNotFound);
+
+    expect(await (await t.fetch("/inner")).text()).toBe("inner");
+    expect(await (await t.fetch("/outer")).text()).toBe("outer");
+    expect(t.hooks.onError).not.toHaveBeenCalled();
+
+    expect((await t.fetch("/ret-404")).status).toBe(404);
+    expect(innerSeen).toEqual(["inner:/inner 200", "outer:/inner 200"]);
+    expect(outerSeen).toEqual(["/inner 200", "/outer 200", "/ret-404 404"]);
+    expect(t.hooks.onError).toHaveBeenCalledTimes(1);
+  });
+
+  it("sync nested app.handler fallthrough does not suppress outer onResponse on kNotFound", async () => {
+    const outerSeen: string[] = [];
+    const syncInner = new H3().get("/sync-inner", () => "sync-inner");
+    t.app.use(
+      onResponse((res, event) => void outerSeen.push(`${event.url.pathname} ${res.status}`)),
+    );
+    t.app.use(syncInner.handler);
+    t.app.get("/ret-404", () => kNotFound);
+
+    expect(await (await t.fetch("/sync-inner")).text()).toBe("sync-inner");
+    expect((await t.fetch("/ret-404")).status).toBe(404);
+    expect(outerSeen).toEqual(["/sync-inner 200", "/ret-404 404"]);
+  });
+
+  it("composes with onError() middleware in both orders for thrown errors and 404s", async () => {
+    // Order 1: onError outer, onResponse inner
+    const order1: string[] = [];
+    const app1 = new H3({ silent: true });
+    app1.use(
+      onError((err) => {
+        order1.push(`error:${err.status}`);
+        if (err.status === 401) {
+          return new Response("handled-401", { status: 418 });
+        }
+      }),
+    );
+    app1.use(
+      onResponse((res) => {
+        order1.push(`response:${res.status}`);
+      }),
+    );
+    app1.get("/handled", () => {
+      throw new HTTPError({ status: 401 });
+    });
+    app1.get("/rethrown", () => {
+      throw new HTTPError({ status: 503 });
+    });
+
+    const r1 = await app1.request("/handled");
+    expect(r1.status).toBe(418);
+    expect(await r1.text()).toBe("handled-401");
+    expect((await app1.request("/rethrown")).status).toBe(503);
+    expect((await app1.request("/missing")).status).toBe(404);
+    expect(order1).toEqual([
+      "error:401",
+      "response:418",
+      "error:503",
+      "response:503",
+      "error:404",
+      "response:404",
+    ]);
+
+    // Order 2: onResponse outer, onError inner
+    const order2: string[] = [];
+    const app2 = new H3({ silent: true });
+    app2.use(
+      onResponse((res) => {
+        order2.push(`response:${res.status}`);
+      }),
+    );
+    app2.use(
+      onError((err) => {
+        order2.push(`error:${err.status}`);
+        if (err.status === 401) {
+          return new Response("handled-401", { status: 418 });
+        }
+      }),
+    );
+    app2.get("/handled", () => {
+      throw new HTTPError({ status: 401 });
+    });
+    app2.get("/rethrown", () => {
+      throw new HTTPError({ status: 503 });
+    });
+
+    expect((await app2.request("/handled")).status).toBe(418);
+    expect((await app2.request("/rethrown")).status).toBe(503);
+    expect((await app2.request("/missing")).status).toBe(404);
+    expect(order2).toEqual([
+      "error:401",
+      "response:418",
+      "error:503",
+      "response:503",
+      "error:404",
+      "response:404",
+    ]);
+
+    // Order 3: global onError + route-level onResponse
+    const order3: string[] = [];
+    const app3 = new H3({ silent: true });
+    app3.use(
+      onError((err) => {
+        order3.push(`global-error:${err.status}`);
+        return new Response("global-handled", { status: 418 });
+      }),
+    );
+    app3.get(
+      "/route",
+      () => {
+        throw new HTTPError({ status: 401 });
+      },
+      {
+        middleware: [
+          onResponse((res) => {
+            order3.push(`route-response:${res.status}`);
+          }),
+        ],
+      },
+    );
+
+    const r3 = await app3.request("/route");
+    expect(r3.status).toBe(418);
+    expect(await r3.text()).toBe("global-handled");
+    expect(order3).toEqual(["global-error:401", "route-response:418"]);
+  });
+
+  it("toMiddleware(inner) does not fall through when inner route throws HTTPError(404)", async () => {
+    const innerSeen: number[] = [];
+    const inner = new H3()
+      .use(onResponse((res) => void innerSeen.push(res.status)))
+      .get("/item", () => {
+        throw new HTTPError({ status: 404, message: "item missing" });
+      });
+    t.app.use(toMiddleware(inner));
+    t.app.get("/**", () => "fallback");
+
+    const res = await t.fetch("/item");
+    expect(res.status).toBe(404);
+    expect((await res.json()).message).toBe("item missing");
+    expect(innerSeen).toEqual([404]);
+  });
+
+  it("mount() restores event.url.pathname before onError and onResponse run on thrown errors", async () => {
+    const seen: string[] = [];
+    const subApp = new H3();
+    subApp.use(
+      onResponse((res, event) => {
+        seen.push(`response:${event.url.pathname}:${res.status}`);
+      }),
+    );
+    subApp.use(() => {
+      throw new HTTPError({ status: 401 });
+    });
+    subApp.get("/test", () => "ok");
+
+    t.app.mount("/api", subApp);
+    t.app.config.onError = (error, event) => {
+      seen.push(`error:${event.url.pathname}:${error.status}`);
+    };
+
+    const res = await t.fetch("/api/test");
+    expect(res.status).toBe(401);
+    expect(seen).toEqual(["error:/api/test:401", "response:/api/test:401"]);
+  });
+
+  it("runs before global onResponse and onDispose on normal and error responses", async () => {
+    for (const path of ["/ok", "/boom"]) {
+      const calls: string[] = [];
+      let disposed = false;
+      t.hooks.onResponse.mockImplementationOnce(() => {
+        calls.push("app:onResponse");
+      });
+      t.app.use(
+        onResponse((_res, event) => {
+          if (event.url.pathname === path) {
+            calls.push("middleware:onResponse");
+          }
+        }),
+      );
+      if (path === "/ok") {
+        t.app.get("/ok", (event) => {
+          onDispose(event, () => {
+            calls.push("dispose");
+            disposed = true;
+          });
+          return "ok";
+        });
+      } else {
+        t.app.get("/boom", (event) => {
+          onDispose(event, () => {
+            calls.push("dispose");
+            disposed = true;
+          });
+          throw new HTTPError({ status: 500 });
+        });
+      }
+
+      const res = await t.fetch(path);
+      await res.text();
+      await vi.waitFor(() => {
+        expect(disposed).toBe(true);
+      });
+      expect(calls, path).toEqual(["middleware:onResponse", "app:onResponse", "dispose"]);
+    }
+  });
+
+  it("runs when a matched route returns or throws kNotFound", async () => {
+    const seen: string[] = [];
+    t.app.use(
+      onResponse((res, event) => {
+        seen.push(`${event.url.pathname} ${res.status}`);
+      }),
+    );
+    t.app.get("/ret-404", () => kNotFound);
+    t.app.get("/throw-404", () => {
+      throw kNotFound;
+    });
+
+    expect((await t.fetch("/ret-404")).status).toBe(404);
+    expect((await t.fetch("/throw-404")).status).toBe(404);
+    expect(seen).toEqual(["/ret-404 404", "/throw-404 404"]);
+  });
+
+  it("does not invoke app.config.onError twice when a deferred onResponse hook throws", async () => {
+    const seen: string[] = [];
+    const consoleError = vi.spyOn(console, "error").mockImplementation(() => {});
+    t.app.use(
+      onResponse((res) => {
+        seen.push(`outer:${res.status}`);
+      }),
+    );
+    t.app.use(
+      onResponse((res) => {
+        seen.push(`inner:${res.status}`);
+        throw new Error("hook boom");
+      }),
+    );
+    t.app.get("/boom", () => {
+      throw new HTTPError({ status: 401 });
+    });
+
+    const res = await t.fetch("/boom");
+    expect(res.status).toBe(500);
+    expect(seen).toEqual(["inner:401", "outer:500"]);
+    expect(t.hooks.onError).toHaveBeenCalledTimes(1);
+    expect(t.hooks.onResponse).toHaveBeenCalledTimes(1);
+    consoleError.mockRestore();
   });
 });

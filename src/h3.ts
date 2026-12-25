@@ -67,7 +67,19 @@ export class H3Core implements H3CoreType {
       event.context.params = route.params;
       event.context.matchedRoute = route.data;
     }
-    return (this["~dispatch"] ??= createDispatcher(this))(event, route);
+    const res = (this["~dispatch"] ??= createDispatcher(this))(event, route);
+    if (!route?.data && event.app && event.app !== this) {
+      const clear = () => {
+        if (event[kNotFound] === false) {
+          event[kNotFound] = undefined;
+        }
+      };
+      if (typeof (res as PromiseLike<unknown>)?.then === "function") {
+        return Promise.resolve(res).finally(clear);
+      }
+      clear();
+    }
+    return res;
   }
 
   "~request"(request: ServerRequest, context?: H3EventContext): Response | Promise<Response> {
@@ -117,13 +129,11 @@ export class H3Core implements H3CoreType {
  * invalidation) — never per request.
  */
 function createDispatcher(app: H3Core): NonNullable<H3Core["~dispatch"]> {
-  // No route matched. When this is the app the event belongs to, mark the miss as final so
-  // `onError()` middleware can render it as a 404. Nested in another app, it stays unmarked
-  // and the outer app keeps falling through to its own routes.
+  // No route matched. Mark `true` when this is the app the event belongs to (or standalone)
+  // so `onError()` and `onResponse()` treat the miss as a final 404. Nested in another app,
+  // mark `false` so nested middleware lets the outer app keep falling through to its routes.
   const notFound: EventHandler = (event) => {
-    if (event.app === app) {
-      event[kNotFound] = true;
-    }
+    event[kNotFound] = !event.app || event.app === app;
     return kNotFound;
   };
   if (app["~getMiddleware"] !== H3Core.prototype["~getMiddleware"]) {
